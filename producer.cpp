@@ -12,11 +12,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <semaphore.h>
+#include <csignal>
+#include <cerrno>
 #include<time.h>
 
 using namespace std;
 
 #define SHM_NAME "/lab4_buffer"
+
+volatile sig_atomic_t stop_requested = 0;
+
+void handle_signal(int signal_number) {
+    (void)signal_number;
+    stop_requested = 1;
+}
 
 struct PriceUpdate {
     char commodity[11];
@@ -53,6 +62,15 @@ void log_message(string commodity, string message) {
 }
 
 int main(int argc, char* argv[]) {
+
+    struct sigaction sa = {};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGINT, &sa, nullptr) == -1) {
+        perror("sigaction");
+        return 1;
+    }
 
     if (argc != 6) {
         cerr << "Wrong number of arguments!" << endl;
@@ -122,7 +140,7 @@ int main(int argc, char* argv[]) {
 
     PriceUpdate* buffer = (PriceUpdate*)(shared + 1);
 
-    while (true) {
+    while (!stop_requested) {
 
         // Generate random price
         double price = dist(gen);
@@ -140,6 +158,9 @@ int main(int argc, char* argv[]) {
 
         // Wait for an empty slot
         if (sem_wait(&shared->empty) == -1) {
+            if (errno == EINTR && stop_requested)
+                break;
+
             perror("sem_wait empty");
             munmap(ptr, shm_size);
             return 1;
@@ -150,10 +171,22 @@ int main(int argc, char* argv[]) {
 
         // Lock the buffer
         if (sem_wait(&shared->mutex) == -1) {
-            perror("sem_wait mutex");
             sem_post(&shared->empty);
+
+            if (errno == EINTR && stop_requested)
+                break;
+
+            perror("sem_wait mutex");
             munmap(ptr, shm_size);
             return 1;
+        }
+
+        // If Ctrl+C arrived while waiting for the mutex, release
+        // the resources acquired for this buffer operation.
+        if (stop_requested) {
+            sem_post(&shared->mutex);
+            sem_post(&shared->empty);
+            break;
         }
 
         // Insert price into buffer
@@ -178,7 +211,7 @@ int main(int argc, char* argv[]) {
             perror("sem_post full");
             munmap(ptr, shm_size);
             return 1;
-        }
+}
 
         // Sleep before generating the next price
         log_message(commodity,
@@ -193,4 +226,3 @@ int main(int argc, char* argv[]) {
 
     return 0;
 }
-

@@ -8,10 +8,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <semaphore.h>
+#include <csignal>
+#include <cerrno>
 
 using namespace std;
 
 #define SHM_NAME "/lab4_buffer"
+
+volatile sig_atomic_t stop_requested = 0;
+
+void handle_signal(int signal_number) {
+    (void)signal_number;
+    stop_requested = 1;
+}
 
 struct PriceUpdate {
     char commodity[11];
@@ -53,6 +62,15 @@ string getArrow(double current, double previous) {
 }
 
 int main(int argc, char* argv[]) {
+
+    struct sigaction sa = {};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGINT, &sa, nullptr) == -1) {
+        perror("sigaction");
+        return 1;
+    }
 
     if (argc != 2) {
         cerr << "Wrong number of arguments!" << endl;
@@ -155,17 +173,32 @@ int main(int argc, char* argv[]) {
         stats[i].avgArrow = "-";
     }
 
-    while (true) {
+    while (!stop_requested) {
 
         // Wait for an available item
         if (sem_wait(&shared->full) == -1) {
+            if (errno == EINTR && stop_requested)
+                break;
+
             perror("sem_wait full");
             break;
         }
 
         // Lock the buffer
         if (sem_wait(&shared->mutex) == -1) {
+            sem_post(&shared->full);
+
+            if (errno == EINTR && stop_requested)
+                break;
+
             perror("sem_wait mutex");
+            break;
+        }
+
+        // If Ctrl+C arrived while waiting for the mutex, return
+        // the item notification before leaving the loop.
+        if (stop_requested) {
+            sem_post(&shared->mutex);
             sem_post(&shared->full);
             break;
         }
@@ -263,12 +296,25 @@ int main(int argc, char* argv[]) {
                  << setw(12) << stats[i].avgPrice
                  << setw(9) << stats[i].avgArrow
                  << endl;
+
+
         }
 
         cout << "==============================================" << endl;
 
         cout << flush;
-    }
+      }
+
+    // The consumer created and initialized the shared resources.
+    // Stop all producers before stopping the consumer.
+    sem_destroy(&shared->mutex);
+    sem_destroy(&shared->empty);
+    sem_destroy(&shared->full);
+
+    munmap(ptr, shm_size);
+    shm_unlink(SHM_NAME);
 
     return 0;
 }
+
+
